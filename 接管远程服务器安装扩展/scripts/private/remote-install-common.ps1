@@ -947,7 +947,10 @@ $发布通道 = '__发布通道__'
 $守卫块 = "`r`n" + [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot 'ssh-pipe-guard.ps1'), [System.Text.Encoding]::UTF8)
 $守卫路径 = Join-Path $env:USERPROFILE 'Documents\WindowsPowerShell\profile.ps1'
 $守卫现状 = if (Test-Path -LiteralPath $守卫路径) { [System.IO.File]::ReadAllText($守卫路径) } else { '' }
-if ($守卫现状 -notmatch "管道执行守卫 v5'") {
+# 版本只以守卫正文为准，升级时不再依赖另一处手写数字保持同步。
+$守卫版本 = [regex]::Match($守卫块, '管道执行守卫 v\d+').Value
+if ([string]::IsNullOrWhiteSpace($守卫版本)) { throw '管道执行守卫缺少版本标记，拒绝部署。' }
+if (-not $守卫现状.Contains($守卫版本 + "'")) {
 	# 先剥离旧版守卫块再贴新版：守卫总是追加在文件末尾，从首个守卫特征行截到文件尾即可；旧块若留在前面会先于新版触发并永久卡死（等 EOF 的旧 ReadToEnd）
 	$截断位置 = -1
 	foreach ($特征 in @('$守卫标记 = ''Remote-SSH 管道执行守卫', '# Remote-SSH 管道执行守卫', '$stdinScriptText', '[Console]::IsInputRedirected')) {
