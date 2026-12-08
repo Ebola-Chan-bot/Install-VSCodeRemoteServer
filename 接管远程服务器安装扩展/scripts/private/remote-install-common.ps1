@@ -886,17 +886,16 @@ function 测试-压缩包完整 {
 	)
 
 	# 完整性快检：zip 查头部 PK 魔数与尾部 EOCD 结束记录（PK\x05\x06，必在尾 64KB 内，截断包必缺）。Expand-Archive 对坏包只会报晦涩的 "End of Central Directory record could not be found"，前置校验可给出清晰结论并触发自愈
-	if ([string]::IsNullOrWhiteSpace($路径) -or -not (Test-Path -LiteralPath $路径)) { return $false }
+	if ([string]::IsNullOrWhiteSpace($路径)) { return $false }
 	try {
-		$信息 = Get-Item -LiteralPath $路径
-		if ($信息.Length -lt 22) { return $false }
-		$流 = [System.IO.File]::OpenRead($路径)
+		$流 = [IO.File]::OpenRead((取-Windows扩展路径 $路径))
 		try {
+			if ($流.Length -lt 22) { return $false }
 			$头 = New-Object byte[] 4
 			if ($流.Read($头, 0, 4) -ne 4) { return $false }
 			if ($头[0] -ne 0x50 -or $头[1] -ne 0x4B) { return $false }
-			$尾窗大小 = [int][Math]::Min(65557, $信息.Length)
-			[void]$流.Seek($信息.Length - $尾窗大小, 'Begin')
+			$尾窗大小 = [int][Math]::Min(65557, $流.Length)
+			[void]$流.Seek($流.Length - $尾窗大小, 'Begin')
 			$尾窗 = New-Object byte[] $尾窗大小
 			[void]$流.Read($尾窗, 0, $尾窗大小)
 			for ($i = 0; $i -le $尾窗.Length - 4; $i++) {
@@ -911,33 +910,75 @@ function 测试-压缩包完整 {
 	}
 }
 
+function 取-Windows扩展路径([string]$路径) {
+	if ($路径.StartsWith('\\?\', [StringComparison]::Ordinal)) { return $路径 }
+	$完整路径 = [IO.Path]::GetFullPath($路径)
+	if ($完整路径.StartsWith('\\', [StringComparison]::Ordinal)) { return ('\\?\UNC\' + $完整路径.Substring(2)) }
+	return ('\\?\' + $完整路径)
+}
+
+function 测试-服务端已就绪([string]$目录) {
+	$扩展目录 = 取-Windows扩展路径 $目录
+	return ([IO.File]::Exists($扩展目录 + '\product.json') -and [IO.Directory]::Exists($扩展目录 + '\bin'))
+}
+
+function 取-服务端目录清单([string]$目录) {
+	$目录信息 = [IO.DirectoryInfo]::new((取-Windows扩展路径 $目录))
+	return ($目录信息.GetFileSystemInfos() | Select-Object Name, Length, Mode | Format-Table -AutoSize | Out-String).TrimEnd()
+}
+
 function 展开-服务器压缩包 {
 	param(
 		[string]$压缩包路径,
 		[string]$目标目录
 	)
 
-	Expand-Archive -Path $压缩包路径 -DestinationPath $目标目录 -Force
-
-	$目录项列表 = @(Get-ChildItem -Force $目标目录)
-	if ($目录项列表.Count -eq 1 -and $目录项列表[0].PSIsContainer) {
-		$内层目录 = $目录项列表[0]
-		Get-ChildItem -Force $内层目录.FullName | Move-Item -Destination $目标目录 -Force
-		Remove-Item $内层目录.FullName -Recurse -Force
-	}
-
-	$包装目录 = Get-ChildItem -Force $目标目录 -Directory | Where-Object { $_.Name -like 'vscode-server-*' } | Select-Object -First 1
-	if ($null -ne $包装目录) {
-		foreach ($包装目录项 in (Get-ChildItem -Force $包装目录.FullName)) {
-			$目标路径 = Join-Path $目标目录 $包装目录项.Name
-			if (-not (Test-Path $目标路径)) {
-				Move-Item $包装目录项.FullName -Destination $目标目录 -Force
+	Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
+	$目标目录 = 取-Windows扩展路径 $目标目录
+	$父目录 = [IO.Path]::GetDirectoryName($目标目录)
+	$解压目录 = [IO.Path]::Combine($父目录, [IO.Path]::GetRandomFileName())
+	$压缩包路径 = 取-Windows扩展路径 $压缩包路径
+	$压缩包 = [IO.Compression.ZipFile]::OpenRead($压缩包路径)
+	try {
+		$条目列表 = @($压缩包.Entries | Where-Object { $_.FullName })
+		$包装前缀 = ''
+		$首条路径 = $条目列表[0].FullName.Replace('\', '/')
+		$分隔位置 = $首条路径.IndexOf('/')
+		if ($分隔位置 -gt 0) {
+			$候选前缀 = $首条路径.Substring(0, $分隔位置 + 1)
+			if (-not ($条目列表 | Where-Object { -not $_.FullName.Replace('\', '/').StartsWith($候选前缀, [StringComparison]::Ordinal) } | Select-Object -First 1)) {
+				$包装前缀 = $候选前缀
 			}
 		}
-		Remove-Item $包装目录.FullName -Recurse -Force
+		[void][IO.Directory]::CreateDirectory($解压目录)
+		foreach ($条目 in $条目列表) {
+			$相对路径 = $条目.FullName.Replace('\', '/').Substring($包装前缀.Length)
+			if ($相对路径 -eq '') { continue }
+			$路径片段 = $相对路径.TrimEnd('/') -split '/'
+			if ($路径片段 -contains '' -or $路径片段 -contains '.' -or $路径片段 -contains '..' -or $相对路径.Contains(':')) {
+				throw ('压缩包包含无效路径：{0}' -f $条目.FullName)
+			}
+			$落地路径 = $解压目录 + '\' + ($路径片段 -join '\')
+			if ($相对路径.EndsWith('/')) {
+				[void][IO.Directory]::CreateDirectory($落地路径)
+			} else {
+				[void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($落地路径))
+				[IO.Compression.ZipFileExtensions]::ExtractToFile($条目, $落地路径, $false)
+			}
+		}
+		if (-not (测试-服务端已就绪 $解压目录)) {
+			throw '服务端包解压后缺少 product.json 或 bin。'
+		}
+		if ([IO.Directory]::Exists($目标目录)) { [IO.Directory]::Delete($目标目录) }
+		[IO.Directory]::Move($解压目录, $目标目录)
+	} finally {
+		$压缩包.Dispose()
+		try { if ([IO.Directory]::Exists($解压目录)) { [IO.Directory]::Delete($解压目录, $true) } } catch {
+			Write-Warning ('清理解压临时目录失败：{0}' -f $_.Exception.Message)
+		}
 	}
 
-	Remove-Item $压缩包路径 -Force -ErrorAction SilentlyContinue
+	try { [IO.File]::Delete($压缩包路径) } catch { Write-Warning ('清理服务端压缩包失败：{0}' -f $_.Exception.Message) }
 }
 
 $提交号 = '__提交号__'
@@ -1089,7 +1130,7 @@ if ($暂存目录 -eq 'AUTO') {
 $系统架构 = 取-系统架构标识
 $最终安装目录 = 取-安装目录 -通道 $发布通道 -版本提交号 $提交号
 # 固定文件名（不含随机后缀），使同一安装目录下的下载路径确定，便于识别与断点续传定位
-$下载压缩包路径 = Join-Path $最终安装目录 'vscode-server-download.zip'
+$下载压缩包路径 = Join-Path (Split-Path -Parent $最终安装目录) 'vscode-server-download.zip'
 $下载地址 = 取-下载地址 -通道 $发布通道 -版本提交号 $提交号 -架构 $系统架构
 $CLI信息 = 取-CLI安装信息 -通道 $发布通道 -版本提交号 $提交号 -架构 $系统架构
 
@@ -1107,7 +1148,7 @@ if (-not (回放-历史清理报告 -报告路径 $历史清理报告路径)) {
 # ===== 判定待装产物：已就位的产物不参与竞速，避免无谓的下载与上传 =====
 $CLI已就位 = Test-Path -LiteralPath $CLI信息.落地路径
 # Remote-SSH 的 CLI 用 server 目录下的 product.json 与 bin 判定安装完整性
-$服务端已就绪 = (Test-Path -LiteralPath (Join-Path $最终安装目录 'product.json')) -and (Test-Path -LiteralPath (Join-Path $最终安装目录 'bin'))
+$服务端已就绪 = 测试-服务端已就绪 $最终安装目录
 
 $启用竞速 = -not [string]::IsNullOrWhiteSpace($暂存目录)
 $CLI获胜包路径 = $null
@@ -1165,10 +1206,10 @@ while ($null -eq $安装锁流) {
 try {
 	Write-Host ('已取得同提交号安装锁（等待 {0:N1} 秒）。' -f ((Get-Date) - $安装锁起始).TotalSeconds)
 	$CLI已就位 = Test-Path -LiteralPath $CLI信息.落地路径
-	$服务端已就绪 = (Test-Path -LiteralPath (Join-Path $最终安装目录 'product.json')) -and (Test-Path -LiteralPath (Join-Path $最终安装目录 'bin'))
+	$服务端已就绪 = 测试-服务端已就绪 $最终安装目录
 	if ($服务端已就绪) {
 		Write-Host ('同提交号的 Server 已由并行安装会话完整安装，跳过清理与解压: {0}' -f $最终安装目录)
-		$目录表格 = (Get-ChildItem -Force $最终安装目录 | Select-Object Name, Length, Mode | Format-Table -AutoSize | Out-String).TrimEnd()
+		$目录表格 = 取-服务端目录清单 $最终安装目录
 		Write-Host $目录表格
 		if ('__清理未认证连接__' -eq '1') { 清理-未认证SSH残留代理 }
 		return
@@ -1190,14 +1231,15 @@ try {
 	}
 	if ($服务端已就绪) {
 		Write-Host ('同提交号的 Server 已完整安装，跳过下载与解压: {0}' -f $最终安装目录)
-		$目录表格 = (Get-ChildItem -Force $最终安装目录 | Select-Object Name, Length, Mode | Format-Table -AutoSize | Out-String).TrimEnd()
+		$目录表格 = 取-服务端目录清单 $最终安装目录
 		Write-Host $目录表格
 		if ('__清理未认证连接__' -eq '1') { 清理-未认证SSH残留代理 }
 		return
 	}
 	停止-占用安装目录的进程 -安装目录 $最终安装目录 -版本提交号 $提交号
-	if (Test-Path $最终安装目录) { Remove-Item $最终安装目录 -Recurse -Force -ErrorAction SilentlyContinue }
-	New-Item -ItemType Directory -Force $最终安装目录 | Out-Null
+	$扩展安装目录 = 取-Windows扩展路径 $最终安装目录
+	if ([IO.Directory]::Exists($扩展安装目录)) { [IO.Directory]::Delete($扩展安装目录, $true) }
+	[void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($扩展安装目录))
 	if (-not $启用竞速) {
 		Write-Host '开始通过 HTTP 断点续传下载压缩包。'
 		通过HTTP断点续传下载 -下载地址 $下载地址 -目标路径 $下载压缩包路径
@@ -1207,10 +1249,12 @@ try {
 	$候选包列表 += $下载压缩包路径
 	$可用包路径 = ''
 	foreach ($候选包 in ($候选包列表 | Select-Object -Unique)) {
-		if ([string]::IsNullOrWhiteSpace($候选包) -or -not (Test-Path -LiteralPath $候选包)) { continue }
+		if ([string]::IsNullOrWhiteSpace($候选包)) { continue }
+		$扩展包路径 = 取-Windows扩展路径 $候选包
+		if (-not [IO.File]::Exists($扩展包路径)) { continue }
 		if (测试-压缩包完整 $候选包) { $可用包路径 = $候选包; break }
 		Write-Host ('警告: 压缩包不完整（疑似截断），弃用: {0}' -f $候选包)
-		Remove-Item -LiteralPath $候选包 -Force -ErrorAction SilentlyContinue
+		[IO.File]::Delete($扩展包路径)
 	}
 	if ($可用包路径 -eq '') {
 		Write-Host '所有候选压缩包均不可用，前台重新下载。'
@@ -1222,7 +1266,7 @@ try {
 	展开-服务器压缩包 -压缩包路径 $可用包路径 -目标目录 $最终安装目录
 	if (-not [string]::IsNullOrWhiteSpace($暂存目录)) { 清理-竞速暂存目录 -暂存目录 $暂存目录 }
 	Write-Host '安装完成，当前目录内容如下。'
-	$目录表格 = (Get-ChildItem -Force $最终安装目录 | Select-Object Name, Length, Mode | Format-Table -AutoSize | Out-String).TrimEnd()
+	$目录表格 = 取-服务端目录清单 $最终安装目录
 	Write-Host $目录表格
 	if ('__清理未认证连接__' -eq '1') { 清理-未认证SSH残留代理 }
 } finally {
