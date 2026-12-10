@@ -155,6 +155,7 @@ function 展开-CLI压缩包 {
 	New-Item -ItemType Directory -Force $数据目录 | Out-Null
 	$临时解压目录 = Join-Path $数据目录 ('cli-unpack-{0}' -f ([System.IO.Path]::GetRandomFileName()))
 	try {
+		确认-ZIP内容 $压缩包路径
 		Expand-Archive -Path $压缩包路径 -DestinationPath $临时解压目录 -Force
 		$包内路径 = Join-Path $临时解压目录 $CLI信息.包内可执行名
 		if (-not (Test-Path -LiteralPath $包内路径)) {
@@ -211,7 +212,7 @@ function 竞速-单个产物 {
 
 	# ===== 成品已完整则直接获胜（存在即视为完成）=====
 	# 竞速目录按提交号命名，目录内的包名同名即同版本；成品只会由「下载完整后改名发布」产生，所以见到完整成品就不必再下载一轮（实测 190MB 包在慢网下两边各下一遍纯属浪费带宽）。完整性用 EOCD 快检（见 测试-压缩包完整），旧版直接写成品名留下的截断半成品会在这里被判为不完整而重下。
-	if ((Test-Path -LiteralPath $远程包路径) -and (测试-压缩包完整 $远程包路径)) {
+	if ((Test-Path -LiteralPath $远程包路径) -and (确认-竞速压缩包 $远程包路径 $产物名 '远程自下载')) {
 		Remove-Item -LiteralPath $远程完成标记, $本地取消标记 -Force -ErrorAction SilentlyContinue
 		New-Item -ItemType File -Force $远程完成标记 | Out-Null
 		Write-Host ('[远程自下载-{0}] 远端已有完整自下载成品（{1} 字节），直接判远程自下载获胜，跳过重复下载。' -f $产物名, (Get-Item -LiteralPath $远程包路径).Length)
@@ -416,8 +417,22 @@ function 竞速-全部产物 {
 					}
 				}
 				$获胜方 = $null
-				if (Test-Path -LiteralPath $项.远程完成标记) { $获胜方 = '远程自下载' }
-				elseif (Test-Path -LiteralPath $项.本地完成标记) { $获胜方 = '本地供给' }
+				$结束状态 = @('Completed', 'Failed', 'Stopped')
+				$双方已结束 = $项.下载作业.State -in $结束状态 -and ($null -eq $项.供给作业 -or $项.供给作业.State -in $结束状态)
+				if (Test-Path -LiteralPath $项.远程完成标记) {
+					if (确认-竞速压缩包 $项.远程包路径 $产物名 '远程自下载') { $获胜方 = '远程自下载' }
+					else {
+						Remove-Item -LiteralPath $项.远程完成标记 -Force -ErrorAction SilentlyContinue
+						if ($null -ne $项.供给作业) { Write-Host ('[{0}] 保留本地供给，等待可用的替代包。' -f $产物名) }
+					}
+				}
+				if ($null -eq $获胜方 -and (Test-Path -LiteralPath $项.本地完成标记)) {
+					if (确认-竞速压缩包 $项.本地包路径 $产物名 '本地供给') { $获胜方 = '本地供给' }
+					else { Remove-Item -LiteralPath $项.本地完成标记 -Force -ErrorAction SilentlyContinue }
+				}
+				if ($null -eq $获胜方 -and $双方已结束) {
+					throw ('警告：{0}安装包不可用，远程下载和本地供给均未交付通过校验的 ZIP，已停止安装。' -f $产物名)
+				}
 				if ($null -ne $获胜方) {
 					New-Item -ItemType File -Force $项.本地取消标记 | Out-Null
 					Stop-Job -Job $项.下载作业 -ErrorAction SilentlyContinue
@@ -880,6 +895,36 @@ function 通过HTTP断点续传下载 {
 	}
 }
 
+function 确认-竞速压缩包([string]$路径, [string]$产物名, [string]$来源) {
+	try {
+			确认-ZIP内容 $路径
+			return $true
+	} catch {
+		Write-Host ('警告：[{0}-{1}] ZIP 内容校验失败，已拒绝此包。{2}' -f $来源, $产物名, $_.Exception.Message)
+		return $false
+	}
+}
+
+function 确认-ZIP内容([string]$路径) {
+	if (-not (测试-压缩包完整 $路径)) { throw ('ZIP 文件缺失或归档结构不完整：{0}' -f $路径) }
+	$解压工具 = Get-Command tar.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+	if ($null -eq $解压工具) { throw '远端缺少 tar.exe，无法校验 ZIP 内容。' }
+	$启动 = New-Object Diagnostics.ProcessStartInfo
+	$启动.FileName = $解压工具.Source
+	$启动.Arguments = '-xOf "' + (取-Windows扩展路径 $路径) + '"'
+	$启动.UseShellExecute = $false
+	$启动.CreateNoWindow = $true
+	$启动.RedirectStandardOutput = $true
+	$启动.RedirectStandardError = $true
+	$进程 = [Diagnostics.Process]::Start($启动)
+	try {
+		$错误任务 = $进程.StandardError.ReadToEndAsync()
+		$进程.StandardOutput.BaseStream.CopyTo([IO.Stream]::Null)
+		$进程.WaitForExit()
+		if ($进程.ExitCode -ne 0) { throw ('{0}：{1}' -f $路径, $错误任务.Result.Trim()) }
+	} finally { $进程.Dispose() }
+}
+
 function 测试-压缩包完整 {
 	param(
 		[string]$路径
@@ -934,6 +979,7 @@ function 展开-服务器压缩包 {
 	)
 
 	Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
+	确认-ZIP内容 $压缩包路径
 	$目标目录 = 取-Windows扩展路径 $目标目录
 	$父目录 = [IO.Path]::GetDirectoryName($目标目录)
 	$解压目录 = [IO.Path]::Combine($父目录, [IO.Path]::GetRandomFileName())
