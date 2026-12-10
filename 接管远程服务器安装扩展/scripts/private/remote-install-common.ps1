@@ -313,6 +313,15 @@ function 竞速-单个产物 {
 					$响应 = [System.Net.HttpWebResponse]$请求.GetResponse()
 					try { $就绪 = ([int]$响应.StatusCode -eq 200 -and $响应.ContentLength -gt 0) } finally { $响应.Close() }
 				} catch {
+					$网络异常 = $_.Exception.GetBaseException()
+					if ($网络异常 -is [Net.WebException] -and $null -ne $网络异常.Response) {
+						$状态码 = [int]$网络异常.Response.StatusCode
+						$网络异常.Response.Close()
+						if ($状态码 -eq 410) {
+							Write-Output ('警告：[本地供给-{0}] 本地 ZIP 自动修复失败，本路供给已停止。' -f $产物)
+							return
+						}
+					}
 					Start-Sleep -Seconds 1
 				}
 			}
@@ -417,13 +426,15 @@ function 竞速-全部产物 {
 					}
 				}
 				$获胜方 = $null
+				$远程包被拒绝 = $false
 				$结束状态 = @('Completed', 'Failed', 'Stopped')
 				$双方已结束 = $项.下载作业.State -in $结束状态 -and ($null -eq $项.供给作业 -or $项.供给作业.State -in $结束状态)
 				if (Test-Path -LiteralPath $项.远程完成标记) {
+					Write-Host ('__VSI_SNAPSHOT__' + (@{ 端 = '远程'; 产物 = $产物名; 完成 = $true } | ConvertTo-Json -Compress))
 					if (确认-竞速压缩包 $项.远程包路径 $产物名 '远程自下载') { $获胜方 = '远程自下载' }
 					else {
 						Remove-Item -LiteralPath $项.远程完成标记 -Force -ErrorAction SilentlyContinue
-						if ($null -ne $项.供给作业) { Write-Host ('[{0}] 保留本地供给，等待可用的替代包。' -f $产物名) }
+						$远程包被拒绝 = $true
 					}
 				}
 				if ($null -eq $获胜方 -and (Test-Path -LiteralPath $项.本地完成标记)) {
@@ -432,6 +443,9 @@ function 竞速-全部产物 {
 				}
 				if ($null -eq $获胜方 -and $双方已结束) {
 					throw ('警告：{0}安装包不可用，远程下载和本地供给均未交付通过校验的 ZIP，已停止安装。' -f $产物名)
+				}
+				if ($远程包被拒绝 -and $null -eq $获胜方 -and $null -ne $项.供给作业 -and $项.供给作业.State -notin $结束状态) {
+					Write-Host ('[{0}] 保留本地供给，等待可用的替代包。' -f $产物名)
 				}
 				if ($null -ne $获胜方) {
 					New-Item -ItemType File -Force $项.本地取消标记 | Out-Null
@@ -457,9 +471,10 @@ function 竞速-全部产物 {
 			foreach ($产物名 in @('CLI', '服务端')) {
 				if (-not $项表.ContainsKey($产物名) -or $状态表[$产物名].已完成) { continue }
 				# 下载作业首份真实进度之前不发快照：默认零值会被主流程标成「已就绪」而打印「已传 0 字节」（与本地协调器同一道门）。
-				if (-not $状态表[$产物名].已收进度) { continue }
-				Write-Host ('__VSI_SNAPSHOT__' + (@{ 端 = '远程'; 产物 = $产物名; 已下载 = [long]$状态表[$产物名].已下载; 总长度 = [long]$状态表[$产物名].总长度 } | ConvertTo-Json -Compress))
-				if ($状态表[$产物名].本地总长度 -gt 0) { Write-Host ('__VSI_SNAPSHOT__' + (@{ 端 = '本地'; 产物 = $产物名; 已下载 = [long]$状态表[$产物名].本地已下载; 总长度 = [long]$状态表[$产物名].本地总长度 } | ConvertTo-Json -Compress)) }
+				if ($状态表[$产物名].已收进度 -and $项表[$产物名].下载作业.State -notin @('Completed', 'Failed', 'Stopped')) {
+					Write-Host ('__VSI_SNAPSHOT__' + (@{ 端 = '远程'; 产物 = $产物名; 已下载 = [long]$状态表[$产物名].已下载; 总长度 = [long]$状态表[$产物名].总长度 } | ConvertTo-Json -Compress))
+				}
+				if ($状态表[$产物名].本地总长度 -gt 0 -and $项表[$产物名].供给作业.State -notin @('Completed', 'Failed', 'Stopped')) { Write-Host ('__VSI_SNAPSHOT__' + (@{ 端 = '本地'; 产物 = $产物名; 已下载 = [long]$状态表[$产物名].本地已下载; 总长度 = [long]$状态表[$产物名].本地总长度 } | ConvertTo-Json -Compress)) }
 			}
 			Start-Sleep -Seconds 1
 		}

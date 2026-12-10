@@ -1440,6 +1440,10 @@ function 执行-扩展安装 {
 			$产物名 = [string]$快照.产物
 			$端 = [string]$快照.端
 			if ($script:统一竞速汇报.状态.ContainsKey($产物名) -and $script:统一竞速汇报.状态[$产物名].ContainsKey($端)) {
+				if ($快照.完成 -eq $true) {
+					完成-竞速端点 $端 $产物名
+					return $true
+				}
 				$script:统一竞速汇报.状态[$产物名][$端].已下载 = [long]$快照.已下载
 				$script:统一竞速汇报.状态[$产物名][$端].总长度 = [long]$快照.总长度
 				$script:统一竞速汇报.状态[$产物名][$端].已就绪 = $true
@@ -1555,6 +1559,11 @@ function 执行-扩展安装 {
 		foreach ($交接文件 in @(Get-ChildItem -LiteralPath $env:TEMP -Filter $模式 -ErrorAction SilentlyContinue)) {
 			try {
 				$交接 = Get-Content -LiteralPath $交接文件.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+				if ($交接.错误) {
+					$供给表[[string]$交接.远端名] = $false
+					Remove-Item -LiteralPath $交接文件.FullName -Force -ErrorAction SilentlyContinue
+					continue
+				}
 				$数据文件 = [string]$交接.数据文件
 				if (-not (Test-Path -LiteralPath $数据文件)) { throw '数据文件不存在' }
 				$包名 = ([string]$交接.远端名) -replace '\.uploading$', ''
@@ -1604,6 +1613,11 @@ function 执行-扩展安装 {
 				foreach ($交接文件 in @(Get-ChildItem -LiteralPath $扫描目录 -Filter $匹配模式 -ErrorAction SilentlyContinue)) {
 					try {
 						$交接 = Get-Content -LiteralPath $交接文件.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+						if ($交接.错误) {
+							$供给表[[string]$交接.远端名] = $false
+							Remove-Item -LiteralPath $交接文件.FullName -Force -ErrorAction SilentlyContinue
+							continue
+						}
 						$数据文件 = [string]$交接.数据文件
 						if (-not (Test-Path -LiteralPath $数据文件)) { throw '数据文件不存在' }
 						$包名 = ([string]$交接.远端名) -replace '\.uploading$', ''
@@ -1619,6 +1633,11 @@ function 执行-扩展安装 {
 					$包名 = $ctx.Request.Url.AbsolutePath.TrimStart('/')
 					if (-not $供给表.ContainsKey($包名)) {
 						$ctx.Response.StatusCode = 404
+						$ctx.Response.Close()
+						continue
+					}
+					if ($供给表[$包名] -is [bool]) {
+						$ctx.Response.StatusCode = 410
 						$ctx.Response.Close()
 						continue
 					}

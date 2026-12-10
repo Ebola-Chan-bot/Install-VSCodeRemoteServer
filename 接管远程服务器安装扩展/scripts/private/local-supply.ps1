@@ -87,6 +87,79 @@ try {
 		return ($现启动 -eq $父进程启动时刻)
 	}
 
+	function 取-ZIP校验错误([string]$路径) {
+		$工具 = Get-Command tar.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1
+		$启动 = [Diagnostics.ProcessStartInfo]::new($工具.Source, '-xOf "' + $路径 + '"')
+		$启动.UseShellExecute = $false
+		$启动.CreateNoWindow = $true
+		$启动.RedirectStandardOutput = $true
+		$启动.RedirectStandardError = $true
+		$进程 = [Diagnostics.Process]::Start($启动)
+		try {
+			$错误任务 = $进程.StandardError.ReadToEndAsync()
+			$进程.StandardOutput.BaseStream.CopyTo([IO.Stream]::Null)
+			$进程.WaitForExit()
+			if ($进程.ExitCode -ne 0) { return ('tar 退出码 {0}{1}{2}' -f $进程.ExitCode, "`n", $错误任务.Result.Trim()) }
+		} finally { $进程.Dispose() }
+	}
+
+	function 确认-可供给服务端包([string]$路径, [string]$提交) {
+		$错误说明 = 取-ZIP校验错误 $路径
+		if (-not $错误说明) { return }
+		Write-Output ('警告：本地服务端 ZIP 校验失败，尝试用同提交桌面版修复。{0}' -f $错误说明)
+		$坏条目 = @($错误说明 -split '\r?\n' | ForEach-Object {
+			if ($_ -match '^(?<条目>[^:]+):\s+(?:ZIP\b|.*CRC)') { $Matches['条目'] }
+		} | Select-Object -Unique)
+		if (!$坏条目.Count -or $提交 -notmatch '^[0-9a-f]{40}$') { throw $错误说明 }
+		$桌面目录 = $null
+		foreach ($命令 in @(Get-Command code-insiders.cmd, code.cmd -All -ErrorAction SilentlyContinue)) {
+			$根目录 = Split-Path -Parent (Split-Path -Parent $命令.Source)
+			foreach ($候选 in @((Join-Path $根目录 ($提交.Substring(0, 10) + '\resources\app')), (Join-Path $根目录 'resources\app'))) {
+				try {
+					$产品 = [IO.File]::ReadAllText((Join-Path $候选 'product.json')) | ConvertFrom-Json -ErrorAction Stop
+					if ($产品.commit -eq $提交) { $桌面目录 = $候选; break }
+				} catch { }
+			}
+			if ($桌面目录) { break }
+		}
+		if (!$桌面目录) { throw ('找不到提交 {0} 的桌面版。{1}' -f $提交, $错误说明) }
+		Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem -ErrorAction Stop
+		$条目类型 = [IO.Compression.ZipArchiveEntry]
+		$CRC成员 = $条目类型.GetProperty('Crc32')
+		if ($null -eq $CRC成员) { $CRC成员 = $条目类型.GetField('_crc32', [Reflection.BindingFlags]'Instance, NonPublic') }
+		if ($null -eq $CRC成员) { throw '当前 ZIP 运行时无法读取 CRC，不能验证修复文件。' }
+		$副本 = $路径 + '.repair-' + [guid]::NewGuid().ToString('N')
+		$替换备份 = $副本 + '.bak'
+		try {
+			[IO.File]::Copy($路径, $副本)
+			$预期 = @{}
+			$ZIP = [IO.Compression.ZipFile]::Open($副本, 'Update')
+			try {
+				foreach ($名称 in $坏条目) {
+					if ($名称 -notmatch '^(?:vscode-server-[^/]+/)?(?<相对>extensions/[^:]+)$' -or $名称 -match '[\\]|(?:^|/)\.{1,2}(?:/|$)') { throw ('没有受支持的恢复来源：{0}' -f $名称) }
+					$恢复文件 = Join-Path $桌面目录 $Matches['相对']
+					$条目 = $ZIP.GetEntry($名称)
+					if ($null -eq $条目 -or -not [IO.File]::Exists($恢复文件)) { throw ('缺少同提交的恢复文件：{0}' -f $名称) }
+					$预期[$名称] = @{ 长度 = $条目.Length; CRC = $CRC成员.GetValue($条目) }
+					$条目.Delete()
+					[void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($ZIP, $恢复文件, $名称, [IO.Compression.CompressionLevel]::Optimal)
+				}
+			} finally { $ZIP.Dispose() }
+			$ZIP = [IO.Compression.ZipFile]::OpenRead($副本)
+			try {
+				foreach ($名称 in $坏条目) {
+					$条目 = $ZIP.GetEntry($名称)
+					if ($条目.Length -ne $预期[$名称].长度 -or $CRC成员.GetValue($条目) -ne $预期[$名称].CRC) { throw ('同提交文件的长度或 CRC 不匹配：{0}' -f $名称) }
+				}
+			} finally { $ZIP.Dispose() }
+			$复验错误 = 取-ZIP校验错误 $副本
+			if ($复验错误) { throw $复验错误 }
+			[IO.File]::Replace($副本, $路径, $替换备份)
+			[IO.File]::Delete($替换备份)
+			Write-Output ('已自动修复本地服务端 ZIP，整包复验通过（{0} 个条目）。' -f $坏条目.Count)
+		} finally { [IO.File]::Delete($副本) }
+	}
+
 	function 测试-本地包完整([string]$路径) {
 		# 完整性快检：zip 查头部 PK 魔数与尾部 EOCD 结束记录（必在尾 64KB 内，截断包必缺）；tar.gz 查 gzip 头魔数。坏包在这里被拦下，绝不送上远端
 		try {
@@ -200,7 +273,7 @@ try {
 		}
 		# 成品已完整（自己的缓存 / 另一供给进程刚下完 / 素材跨提交号复用）就不再碰网络，直接进上传
 		if ((Test-Path -LiteralPath $成品路径) -and (测试-本地包完整 $成品路径)) {
-			Write-Output ('本地缓存已完整：{0} 字节，跳过下载。' -f (Get-Item -LiteralPath $成品路径).Length)
+			Write-Output ('命中本地缓存：{0} 字节，跳过下载。' -f (Get-Item -LiteralPath $成品路径).Length)
 			$本地包路径 = $成品路径
 			break
 		}
@@ -491,6 +564,18 @@ try {
 		}
 	}
 
+	$交接路径 = Join-Path $env:TEMP ('race-supply-{0}-{1}.job' -f $提交号, $远程包名)
+	if ($系统类型 -eq 'Windows' -and $产物名 -eq '服务端') {
+		try {
+			确认-可供给服务端包 $本地包路径 $提交号
+		} catch {
+			$失败说明 = $_.Exception.Message
+			@{ 远端名 = $远程包名; 错误 = $失败说明 } | ConvertTo-Json | Set-Content -LiteralPath $交接路径 -Encoding UTF8 -ErrorAction Stop
+			Write-Output ('警告：本地服务端 ZIP 损坏或无法校验，自动修复未成功，停止供给。{0}' -f $失败说明)
+			return
+		}
+	}
+
 	# ===== 交接主会话上传（Linux 与 Windows 同一条纪律，供给进程零 SSH/scp 连接）=====
 	# 本进程只负责下载，完成后写 .job 交接文件即退出；主会话的帧上传器线程按「文件帧→改名帧」序送入**同一条** SSH 连接。
 	# 原子性：帧序天然保证「先文件后改名」；改名命令自带取消标记检查——远程已获胜时顺手清掉在途文件再跳过就位（旧版取消分支会把上百 MB 的 .uploading 永久遗留在家目录吃配额，这里一并清理）；目标已存在且长度一致时只补写标记（幂等，文件名含提交号，同名即同版本）。坏包/截断包绝不会被就位。帧通道的落盘点恒为远端登录目录（Linux $HOME，见 会话帧循环.sh / Windows %USERPROFILE%，见 Windows单会话引导.ps1 的帧接收器），改名命令从登录目录取件移入暂存目录；.job 恒落 TEMP 根目录按 race-supply-<提交号>-<远程包名> 固定模式命名（见上方注释）。
@@ -502,7 +587,7 @@ try {
 		$改名命令 = ('$S="' + $远端暂存目录文本 + '"; $U="$env:USERPROFILE\' + $远程包名 + '.uploading"; $P="$S\' + $远程包名 + '"; if (Test-Path -LiteralPath "$S\' + $取消标记名 + '") { Remove-Item -LiteralPath $U -Force -ErrorAction SilentlyContinue } elseif (Test-Path -LiteralPath $U) { if ((Test-Path -LiteralPath $P) -and ((Get-Item -LiteralPath $P).Length -eq (Get-Item -LiteralPath $U).Length)) { New-Item -ItemType File -Force "$S\' + $完成标记名 + '" -ErrorAction SilentlyContinue | Out-Null } else { Move-Item -LiteralPath $U -Destination $P -Force -ErrorAction SilentlyContinue; if (Test-Path -LiteralPath $P) { New-Item -ItemType File -Force "$S\' + $完成标记名 + '" -ErrorAction SilentlyContinue | Out-Null } } }')
 	}
 	$交接 = @{ 数据文件 = $本地包路径; 远端名 = ('{0}.uploading' -f $远程包名); 完成命令 = $改名命令 }
-	$交接 | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $env:TEMP ('race-supply-{0}-{1}.job' -f $提交号, $远程包名)) -Encoding UTF8
+	$交接 | ConvertTo-Json | Set-Content -LiteralPath $交接路径 -Encoding UTF8
 	Write-Output ('本地下载完成：共 {0} 字节，已交接主会话上传（{1}）。' -f (Get-Item -LiteralPath $本地包路径).Length, $远程包名)
 	return
 
